@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SERVICE="tetherd-tunnel.service"
+READY_URL="http://127.0.0.1:20241/ready"
+STATE_DIR="${XDG_RUNTIME_DIR:-/tmp}"
+FAIL_FILE="${STATE_DIR}/tetherd-tunnel-watchdog-${UID}.fails"
+THRESHOLD=2
+
+# Do not restart if the service was intentionally stopped.
+if ! systemctl --user is-active --quiet "$SERVICE"; then
+    rm -f "$FAIL_FILE"
+    exit 0
+fi
+
+if curl -fsS --max-time 5 "$READY_URL" >/dev/null 2>&1; then
+    rm -f "$FAIL_FILE"
+    exit 0
+fi
+
+fails=0
+if [[ -f "$FAIL_FILE" ]]; then
+    fails=$(cat "$FAIL_FILE" 2>/dev/null || echo 0)
+    [[ "$fails" =~ ^[0-9]+$ ]] || fails=0
+fi
+fails=$((fails + 1))
+
+if (( fails >= THRESHOLD )); then
+    echo "tetherd-tunnel-watchdog: $READY_URL failed ${fails} consecutive times; restarting $SERVICE"
+    rm -f "$FAIL_FILE"
+    systemctl --user restart "$SERVICE"
+else
+    echo "$fails" > "$FAIL_FILE"
+    echo "tetherd-tunnel-watchdog: $READY_URL unhealthy (${fails}/${THRESHOLD})"
+fi

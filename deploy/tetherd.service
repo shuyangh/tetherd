@@ -1,0 +1,16 @@
+[Unit]
+Description=tetherd — Personal Linux MCP daemon
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=%h/.config/tetherd/env
+
+[Service]
+Type=simple
+WorkingDirectory=%h
+EnvironmentFile=%h/.config/tetherd/env
+ExecStart=%h/.local/bin/tetherd serve
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

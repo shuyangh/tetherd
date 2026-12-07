@@ -1,0 +1,7 @@
+[Unit]
+Description=Watchdog for tetherd-tunnel.service (/ready health check)
+After=tetherd-tunnel.service
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/tetherd-tunnel-watchdog

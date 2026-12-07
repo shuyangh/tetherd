@@ -1,0 +1,11 @@
+[Unit]
+Description=Run tetherd tunnel watchdog every 30s
+
+[Timer]
+OnActiveSec=30s
+OnUnitActiveSec=30s
+AccuracySec=1s
+Unit=tetherd-tunnel-watchdog.service
+
+[Install]
+WantedBy=timers.target

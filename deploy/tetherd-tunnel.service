@@ -1,0 +1,14 @@
+[Unit]
+Description=Cloudflare Tunnel for tetherd
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=%h/.config/tetherd/cloudflared.token
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/cloudflared tunnel --no-autoupdate --protocol http2 --edge-ip-version 4 run --token-file %h/.config/tetherd/cloudflared.token
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
