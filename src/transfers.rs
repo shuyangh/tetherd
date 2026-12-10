@@ -22,7 +22,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::io::ReaderStream;
 
 use crate::config::current_uid;
-use crate::paths::display_path;
+use crate::paths::{display_path, open_existing_regular_nofollow};
 
 pub const CHUNK_BYTES: u64 = 8 * 1024 * 1024;
 pub const MAX_UPLOAD_BYTES: u64 = 10 * 1024 * 1024 * 1024;
@@ -35,6 +35,8 @@ pub enum TransferMode {
 
 struct Grant {
     target: PathBuf,
+    /// Stable (dev, ino) identity pinned at download authorization time to prevent path-swap TOCTOU.
+    expected_identity: Option<(u64, u64)>,
     expires: f64,
     mode: TransferMode,
     size: u64,
@@ -220,14 +222,17 @@ impl Transfers {
         }
         self.sweep(false);
 
+        let mut expected_identity = None;
         match mode {
             TransferMode::Download => {
-                if !target.is_file() {
-                    return Err("Choose an existing regular file; archive directories first".into());
-                }
-                size = fs::metadata(&target)
-                    .map_err(|e| format!("Cannot stat file: {e}"))?
-                    .len();
+                let file = open_existing_regular_nofollow(&target).map_err(|_| {
+                    "Choose an existing regular file; archive directories first".to_string()
+                })?;
+                let meta = file
+                    .metadata()
+                    .map_err(|e| format!("Cannot stat file: {e}"))?;
+                size = meta.len();
+                expected_identity = Some((meta.dev(), meta.ino()));
             }
             TransferMode::Upload => {
                 if size > MAX_UPLOAD_BYTES {
@@ -268,6 +273,7 @@ impl Transfers {
                 key.clone(),
                 Arc::new(Grant {
                     target: target.clone(),
+                    expected_identity,
                     expires,
                     mode,
                     size,
@@ -410,15 +416,26 @@ impl Transfers {
 }
 
 async fn serve_download(grant: &Grant, head_only: bool, req_headers: &HeaderMap) -> Response {
-    // Open first, then inspect metadata on the opened handle so stat/open refer to the same inode.
-    let Ok(mut file) = tokio::fs::File::open(&grant.target).await else {
-        return json_error(StatusCode::NOT_FOUND, "Source file no longer exists");
+    // Open via parent dirfd + O_NOFOLLOW and verify pinned (dev, ino) identity to prevent TOCTOU swaps.
+    let target = grant.target.clone();
+    let std_file = match tokio::task::spawn_blocking(move || open_existing_regular_nofollow(&target)).await {
+        Ok(Ok(f)) => f,
+        _ => return json_error(StatusCode::NOT_FOUND, "Source file no longer exists"),
     };
+    let mut file = tokio::fs::File::from_std(std_file);
     let Ok(meta) = file.metadata().await else {
         return json_error(StatusCode::NOT_FOUND, "Cannot stat source file");
     };
     if !meta.is_file() {
         return json_error(StatusCode::NOT_FOUND, "Source file no longer exists");
+    }
+    if let Some((exp_dev, exp_ino)) = grant.expected_identity {
+        if meta.dev() != exp_dev || meta.ino() != exp_ino {
+            return json_error(
+                StatusCode::CONFLICT,
+                "Source file changed since transfer link was issued; request a new link",
+            );
+        }
     }
     let total = meta.len();
     let etag = format!("\"{:x}-{:x}-{:x}\"", meta.ino(), total, meta.mtime());

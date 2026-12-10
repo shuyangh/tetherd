@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use base64::Engine;
@@ -12,6 +12,34 @@ use crate::file_inputs::{canonical_mime, identify};
 
 const MAX_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 const MAX_INLINE_BYTES: usize = 1024 * 1024;
+
+/// RAII cleanup guard for temporary partial import files so async cancellation or early returns
+/// never leave orphaned `.tetherd-import-*` files behind.
+struct PartialFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl PartialFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn path(&self) -> &Path {
+        self.path.as_deref().unwrap()
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for PartialFileGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.path.take() {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
 
 pub fn publish_file(partial: &Path, target: &Path, overwrite: bool) -> Result<(), String> {
     if let Ok(meta) = fs::symlink_metadata(target) {
@@ -111,49 +139,40 @@ pub async fn import_url(raw_url: &str, target: &Path, overwrite: bool) -> Result
         .map(|s| s.split(';').next().unwrap_or(s).trim().to_lowercase())
         .unwrap_or_else(|| "application/octet-stream".into());
 
-    let partial = parent.join(format!(".tetherd-import-{}", uuid::Uuid::new_v4().simple()));
-    let write_result = async {
-        let mut out = tokio::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&partial)
+    let mut partial_guard = PartialFileGuard::new(
+        parent.join(format!(".tetherd-import-{}", uuid::Uuid::new_v4().simple())),
+    );
+    let mut out = tokio::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(partial_guard.path())
+        .await
+        .map_err(|e| format!("Cannot create temporary file: {e}"))?;
+    let mut stream = resp.bytes_stream();
+    let mut count: u64 = 0;
+    while let Some(chunk) = stream.next().await {
+        let data =
+            chunk.map_err(|_| "Download interrupted; destination was not changed".to_string())?;
+        count += data.len() as u64;
+        if count > MAX_BYTES {
+            return Err("URL import is limited to 10 GiB per file".into());
+        }
+        out.write_all(&data)
             .await
-            .map_err(|e| format!("Cannot create temporary file: {e}"))?;
-        let mut stream = resp.bytes_stream();
-        let mut count: u64 = 0;
-        while let Some(chunk) = stream.next().await {
-            let data = chunk
-                .map_err(|_| "Download interrupted; destination was not changed".to_string())?;
-            count += data.len() as u64;
-            if count > MAX_BYTES {
-                return Err("URL import is limited to 10 GiB per file".into());
-            }
-            out.write_all(&data)
-                .await
-                .map_err(|e| format!("Write error: {e}"))?;
-        }
-        out.flush().await.map_err(|e| format!("Flush error: {e}"))?;
-        if let Some(exp) = expected {
-            if count != exp {
-                return Err("Download was incomplete; destination was not changed".into());
-            }
-        }
-        Ok(count)
+            .map_err(|e| format!("Write error: {e}"))?;
     }
-    .await;
-
-    let count = match write_result {
-        Ok(n) => n,
-        Err(e) => {
-            let _ = fs::remove_file(&partial);
-            return Err(e);
+    out.flush()
+        .await
+        .map_err(|e| format!("Flush error: {e}"))?;
+    drop(out);
+    if let Some(exp) = expected {
+        if count != exp {
+            return Err("Download was incomplete; destination was not changed".into());
         }
-    };
-
-    if let Err(e) = publish_file(&partial, target, overwrite) {
-        let _ = fs::remove_file(&partial);
-        return Err(e);
     }
+
+    publish_file(partial_guard.path(), target, overwrite)?;
+    partial_guard.disarm();
 
     Ok(json!({
         "size_bytes": count,
@@ -199,20 +218,18 @@ pub async fn import_base64(data: &str, target: &Path, overwrite: bool) -> Result
     if !parent.is_dir() {
         return Err("Parent directory must exist".into());
     }
-    let partial = parent.join(format!(".tetherd-import-{}", uuid::Uuid::new_v4().simple()));
-    if let Err(e) = fs::write(&partial, &decoded) {
-        let _ = fs::remove_file(&partial);
-        return Err(format!("Cannot write temporary file: {e}"));
-    }
-    if let Err(e) = publish_file(&partial, target, overwrite) {
-        let _ = fs::remove_file(&partial);
-        return Err(e);
-    }
+    let mut partial_guard = PartialFileGuard::new(
+        parent.join(format!(".tetherd-import-{}", uuid::Uuid::new_v4().simple())),
+    );
+    fs::write(partial_guard.path(), &decoded)
+        .map_err(|e| format!("Cannot write temporary file: {e}"))?;
+    publish_file(partial_guard.path(), target, overwrite)?;
+    partial_guard.disarm();
 
     let final_mime = if !mime.is_empty() {
         mime
     } else {
-        identify(target, "").await?.mime_type
+        identify(target, "", None).await?.mime_type
     };
     Ok(json!({
         "size_bytes": decoded.len(),

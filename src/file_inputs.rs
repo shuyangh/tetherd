@@ -3,6 +3,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,10 +14,60 @@ use tokio::sync::Semaphore;
 
 use crate::media::{media_info, run_bounded_cmd, save_normalized_png};
 use crate::paths::display_path;
+use crate::permissions::{PermMode, PermissionPolicy};
 use crate::transfers::{TransferMode, Transfers};
 
 const MAX_PDF_PARSE_BYTES: u64 = 100 * 1024 * 1024;
 const INHERITABLE_PAGE_KEYS: &[&[u8]] = &[b"Resources", b"MediaBox", b"CropBox", b"Rotate"];
+
+/// Shared RAII handle for a single staged file. Cloning this handle into `spawn_blocking`
+/// guarantees the file is not deleted while a blocking worker is still writing to it,
+/// and is immediately removed as soon as the worker finishes if the outer future was cancelled.
+struct StagedFileHandle {
+    transfers: Arc<Transfers>,
+    path: PathBuf,
+    disarmed: AtomicBool,
+}
+
+impl Drop for StagedFileHandle {
+    fn drop(&mut self) {
+        if !self.disarmed.load(Ordering::Acquire) {
+            self.transfers.unstage_now(&self.path);
+        }
+    }
+}
+
+/// RAII drop guard so pinned staged files are always cleaned up even if the async request is cancelled.
+struct StagedGuard {
+    transfers: Arc<Transfers>,
+    handles: Vec<Arc<StagedFileHandle>>,
+}
+
+impl StagedGuard {
+    fn new(transfers: Arc<Transfers>) -> Self {
+        Self {
+            transfers,
+            handles: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, path: PathBuf) -> Arc<StagedFileHandle> {
+        let handle = Arc::new(StagedFileHandle {
+            transfers: Arc::clone(&self.transfers),
+            path,
+            disarmed: AtomicBool::new(false),
+        });
+        self.handles.push(Arc::clone(&handle));
+        handle
+    }
+
+    fn disarm_and_expire(&mut self, expires_seconds: u64) {
+        for h in &self.handles {
+            h.disarmed.store(true, Ordering::Release);
+            self.transfers.set_staged_expiry(&h.path, expires_seconds);
+        }
+    }
+}
 
 pub struct FileInfo {
     pub mime_type: String,
@@ -106,7 +157,7 @@ pub fn canonical_mime(value: &str) -> Result<(String, Map<String, Value>), Strin
     Ok((alias_mime(&main).to_string(), params))
 }
 
-pub async fn identify(path: &Path, override_mime: &str) -> Result<FileInfo, String> {
+pub async fn identify(path: &Path, override_mime: &str, policy: Option<&PermissionPolicy>) -> Result<FileInfo, String> {
     if !path.is_file() {
         return Err("Choose an existing regular file".into());
     }
@@ -143,6 +194,7 @@ pub async fn identify(path: &Path, override_mime: &str) -> Result<FileInfo, Stri
             if let Ok(probe) = media_info(
                 path,
                 path.file_name().and_then(|n| n.to_str()).unwrap_or(""),
+                policy,
             )
             .await
             {
@@ -227,7 +279,6 @@ fn parse_pages(selection: &str, total: usize) -> Result<Vec<u32>, String> {
     Ok(out)
 }
 
-/// Guard against cyclic `/Parent` links in malicious PDFs before manipulating page trees.
 fn check_no_parent_cycles(doc: &Document, page_ids: &[ObjectId]) -> Result<(), String> {
     for &start in page_ids {
         let mut cur = start;
@@ -255,8 +306,6 @@ fn check_no_parent_cycles(doc: &Document, page_ids: &[ObjectId]) -> Result<(), S
     Ok(())
 }
 
-/// Materialize inheritable attributes (`/Resources`, `/MediaBox`, `/CropBox`, `/Rotate`) onto each
-/// kept leaf page so flattening `/Pages.Kids` preserves exact rendering and valid `/Parent` links.
 fn resolve_inherited_page_attrs(doc: &Document, page_id: ObjectId) -> Vec<(&'static [u8], Object)> {
     let mut found = Vec::new();
     for &key in INHERITABLE_PAGE_KEYS {
@@ -319,7 +368,6 @@ fn select_pdf_pages(
         _ => return Err("PDF has no valid /Pages root".into()),
     };
 
-    // Propagate inheritable properties onto every kept leaf page BEFORE modifying tree structure.
     let mut kept_ids = Vec::with_capacity(chosen.len());
     for p in &chosen {
         let pid = *page_map
@@ -364,14 +412,21 @@ pub struct FileInputs {
     root: PathBuf,
     transfers: Arc<Transfers>,
     conversion_sem: Arc<Semaphore>,
+    permissions: PermissionPolicy,
 }
 
 impl FileInputs {
-    pub fn new(root: PathBuf, transfers: Arc<Transfers>, max_conversions: usize) -> Self {
+    pub fn new(
+        root: PathBuf,
+        transfers: Arc<Transfers>,
+        max_conversions: usize,
+        permissions: PermissionPolicy,
+    ) -> Self {
         Self {
             root,
             transfers,
             conversion_sem: Arc::new(Semaphore::new(max_conversions.max(1))),
+            permissions,
         }
     }
 
@@ -379,7 +434,7 @@ impl FileInputs {
         if !(60..=3600).contains(&req.expires_seconds) {
             return Err("expires_seconds must be 60..3600".into());
         }
-        let info = identify(&req.path, &req.mime_type).await?;
+        let info = identify(&req.path, &req.mime_type, Some(&self.permissions)).await?;
         let mime = info.mime_type.as_str();
         let kind = info.kind.as_str();
         let normalize = req.normalize || mime == "audio/aiff";
@@ -423,245 +478,245 @@ impl FileInputs {
 
         let mut prepared = req.path.clone();
         let mut transforms: Vec<Value> = Vec::new();
-        let mut derivatives: Vec<PathBuf> = Vec::new();
+        let mut guard = StagedGuard::new(Arc::clone(&self.transfers));
         let mut pdf_total_pages: Option<usize> = None;
         let mut pdf_selected_count: Option<usize> = None;
         let mut media_duration: Option<f64> = None;
 
-        let prep_res: Result<(), String> = async {
-            match kind {
-                "pdf" => {
-                    let _permit = self
-                        .conversion_sem
-                        .acquire()
-                        .await
-                        .map_err(|_| "Conversion semaphore closed".to_string())?;
-                    if req.pages.is_empty() {
-                        let src = req.path.clone();
-                        let total = tokio::task::spawn_blocking(move || count_pdf_pages(&src))
-                            .await
-                            .map_err(|e| format!("PDF task failed: {e}"))??;
-                        pdf_total_pages = Some(total);
-                    } else {
-                        let staged = self.transfers.stage_pinned(".pdf")?;
-                        derivatives.push(staged.clone());
-                        let src = req.path.clone();
-                        let pages_spec = req.pages.clone();
-                        let dst = staged.clone();
-                        let (total, chosen) = tokio::task::spawn_blocking(move || {
-                            select_pdf_pages(&src, &pages_spec, &dst)
-                        })
-                        .await
-                        .map_err(|e| format!("PDF task failed: {e}"))??;
-                        pdf_total_pages = Some(total);
-                        pdf_selected_count = Some(chosen.len());
-                        prepared = staged;
-                        transforms.push(json!({
-                            "operation": "select_pdf_pages",
-                            "source_pages": chosen,
-                        }));
-                    }
-                }
-                "image" if normalize || req.max_dimension > 0 => {
-                    let _permit = self
-                        .conversion_sem
-                        .acquire()
-                        .await
-                        .map_err(|_| "Conversion semaphore closed".to_string())?;
-                    let staged = self.transfers.stage_pinned(".png")?;
-                    derivatives.push(staged.clone());
+        match kind {
+            "pdf" => {
+                let permit = self
+                    .conversion_sem
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| "Conversion semaphore closed".to_string())?;
+                if req.pages.is_empty() {
                     let src = req.path.clone();
+                    let total = tokio::task::spawn_blocking(move || {
+                        let _p = permit;
+                        count_pdf_pages(&src)
+                    })
+                    .await
+                    .map_err(|e| format!("PDF task failed: {e}"))??;
+                    pdf_total_pages = Some(total);
+                } else {
+                    let staged = self.transfers.stage_pinned(".pdf")?;
+                    let staged_hold = guard.push(staged.clone());
+                    let src = req.path.clone();
+                    let pages_spec = req.pages.clone();
                     let dst = staged.clone();
-                    let max_dim = req.max_dimension;
-                    tokio::task::spawn_blocking(move || save_normalized_png(&src, &dst, max_dim))
-                        .await
-                        .map_err(|e| format!("Image task failed: {e}"))??;
+                    let (total, chosen) = tokio::task::spawn_blocking(move || {
+                        let _p = permit;
+                        let _hold = staged_hold;
+                        select_pdf_pages(&src, &pages_spec, &dst)
+                    })
+                    .await
+                    .map_err(|e| format!("PDF task failed: {e}"))??;
+                    pdf_total_pages = Some(total);
+                    pdf_selected_count = Some(chosen.len());
                     prepared = staged;
-                    let mut t = json!({ "operation": "image_to_png" });
-                    if max_dim > 0 {
-                        t.as_object_mut()
-                            .unwrap()
-                            .insert("max_dimension".into(), json!(max_dim));
+                    transforms.push(json!({
+                        "operation": "select_pdf_pages",
+                        "source_pages": chosen,
+                    }));
+                }
+            }
+            "image" if normalize || req.max_dimension > 0 => {
+                let permit = self
+                    .conversion_sem
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| "Conversion semaphore closed".to_string())?;
+                let staged = self.transfers.stage_pinned(".png")?;
+                let staged_hold = guard.push(staged.clone());
+                let src = req.path.clone();
+                let dst = staged.clone();
+                let max_dim = req.max_dimension;
+                tokio::task::spawn_blocking(move || {
+                    let _p = permit;
+                    let _hold = staged_hold;
+                    save_normalized_png(&src, &dst, max_dim)
+                })
+                .await
+                .map_err(|e| format!("Image task failed: {e}"))??;
+                prepared = staged;
+                let mut t = json!({ "operation": "image_to_png" });
+                if max_dim > 0 {
+                    t.as_object_mut()
+                        .unwrap()
+                        .insert("max_dimension".into(), json!(max_dim));
+                }
+                transforms.push(t);
+            }
+            "audio" | "video" => {
+                let raw_fmt = raw_audio_format(mime);
+                let mut raw_args: Vec<String> = Vec::new();
+                let mut rate = 0u32;
+                let mut ch = 0u32;
+                let duration = if let Some(fmt) = raw_fmt {
+                    rate = if req.sample_rate_hz > 0 {
+                        req.sample_rate_hz
+                    } else {
+                        info.mime_parameters
+                            .get("rate")
+                            .and_then(|v| v.as_str())
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(0)
+                    };
+                    ch = if req.channels > 0 {
+                        req.channels
+                    } else {
+                        info.mime_parameters
+                            .get("channels")
+                            .and_then(|v| v.as_str())
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(0)
+                    };
+                    if !(8000..=192000).contains(&rate) || !(1..=8).contains(&ch) {
+                        return Err(
+                            "Raw audio requires sample_rate_hz=8000..192000 and channels=1..8; never guess them"
+                                .into(),
+                        );
+                    }
+                    let block = (if mime == "audio/l16" { 2u64 } else { 1u64 }) * ch as u64;
+                    if info.size_bytes % block != 0 {
+                        return Err(
+                            "Raw audio byte count does not align with the sample/channel frame size"
+                                .into(),
+                        );
+                    }
+                    raw_args = vec![
+                        "-f".into(),
+                        fmt.into(),
+                        "-ar".into(),
+                        rate.to_string(),
+                        "-ac".into(),
+                        ch.to_string(),
+                    ];
+                    info.size_bytes as f64 / (block as f64 * rate as f64)
+                } else {
+                    let probe =
+                        media_info(&req.path, &display_path(&req.path, &self.root), Some(&self.permissions)).await?;
+                    probe
+                        .get("format")
+                        .and_then(|f| f.get("duration"))
+                        .and_then(|d| d.as_str())
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .unwrap_or(0.0)
+                };
+                media_duration = if duration > 0.0 { Some(duration) } else { None };
+                if duration > 0.0 && req.start_seconds >= duration {
+                    return Err(format!(
+                        "start_seconds must be before the media ends ({duration}s)"
+                    ));
+                }
+
+                let needs_conv = raw_fmt.is_some()
+                    || normalize
+                    || req.start_seconds > 0.0
+                    || req.end_seconds != -1.0
+                    || req.fps > 0.0
+                    || req.max_dimension > 0;
+                if needs_conv {
+                    let _permit = self
+                        .conversion_sem
+                        .acquire()
+                        .await
+                        .map_err(|_| "Conversion semaphore closed".to_string())?;
+                    let suffix = if kind == "video" { ".mp4" } else { ".wav" };
+                    let staged = self.transfers.stage_pinned(suffix)?;
+                    let _staged_hold = guard.push(staged.clone());
+
+                    let mut args = raw_args;
+                    args.push("-i".into());
+                    args.push(req.path.to_string_lossy().into_owned());
+                    if req.start_seconds > 0.0 {
+                        args.push("-ss".into());
+                        args.push(req.start_seconds.to_string());
+                    }
+                    if req.end_seconds != -1.0 {
+                        args.push("-t".into());
+                        args.push((req.end_seconds - req.start_seconds).to_string());
+                    }
+                    if kind == "video" {
+                        args.extend(
+                            [
+                                "-map", "0:v:0", "-map", "0:a?", "-c:v", "libx264", "-preset",
+                                "veryfast", "-crf", "18", "-pix_fmt", "yuv420p", "-c:a", "aac",
+                                "-movflags", "+faststart",
+                            ]
+                            .into_iter()
+                            .map(String::from),
+                        );
+                        let mut filters = Vec::new();
+                        if req.fps > 0.0 {
+                            filters.push(format!("fps={}", req.fps));
+                        }
+                        if req.max_dimension > 0 {
+                            filters.push(format!(
+                                "scale={}:{}:force_original_aspect_ratio=decrease:force_divisible_by=2",
+                                req.max_dimension, req.max_dimension
+                            ));
+                        } else {
+                            filters.push("scale=trunc(iw/2)*2:trunc(ih/2)*2".into());
+                        }
+                        args.push("-vf".into());
+                        args.push(filters.join(","));
+                    } else {
+                        args.extend(
+                            ["-map", "0:a:0", "-c:a", "pcm_s16le"]
+                                .into_iter()
+                                .map(String::from),
+                        );
+                    }
+                    run_ffmpeg(&args, &req.path, &staged, &self.permissions).await?;
+                    prepared = staged;
+
+                    let mut t = json!({
+                        "operation": if kind == "video" { "prepare_video" } else { "prepare_audio" }
+                    });
+                    let m = t.as_object_mut().unwrap();
+                    if req.start_seconds > 0.0 || req.end_seconds != -1.0 {
+                        m.insert("source_start_seconds".into(), json!(req.start_seconds));
+                        let end_val = if duration > 0.0 {
+                            json!(if req.end_seconds == -1.0 {
+                                duration
+                            } else {
+                                duration.min(req.end_seconds)
+                            })
+                        } else if req.end_seconds == -1.0 {
+                            Value::Null
+                        } else {
+                            json!(req.end_seconds)
+                        };
+                        m.insert("source_end_seconds".into(), end_val);
+                    }
+                    if req.fps > 0.0 {
+                        m.insert("fps".into(), json!(req.fps));
+                    }
+                    if req.max_dimension > 0 {
+                        m.insert("max_dimension".into(), json!(req.max_dimension));
+                    }
+                    if raw_fmt.is_some() {
+                        m.insert("raw_audio_wrapped".into(), json!(true));
+                        m.insert("sample_rate_hz".into(), json!(rate));
+                        m.insert("channels".into(), json!(ch));
+                    }
+                    if kind == "video" {
+                        m.insert("audio_preserved".into(), json!(true));
                     }
                     transforms.push(t);
                 }
-                "audio" | "video" => {
-                    let raw_fmt = raw_audio_format(mime);
-                    let mut raw_args: Vec<String> = Vec::new();
-                    let mut rate = 0u32;
-                    let mut ch = 0u32;
-                    let duration = if let Some(fmt) = raw_fmt {
-                        rate = if req.sample_rate_hz > 0 {
-                            req.sample_rate_hz
-                        } else {
-                            info.mime_parameters
-                                .get("rate")
-                                .and_then(|v| v.as_str())
-                                .and_then(|s| s.parse().ok())
-                                .unwrap_or(0)
-                        };
-                        ch = if req.channels > 0 {
-                            req.channels
-                        } else {
-                            info.mime_parameters
-                                .get("channels")
-                                .and_then(|v| v.as_str())
-                                .and_then(|s| s.parse().ok())
-                                .unwrap_or(0)
-                        };
-                        if !(8000..=192000).contains(&rate) || !(1..=8).contains(&ch) {
-                            return Err(
-                                "Raw audio requires sample_rate_hz=8000..192000 and channels=1..8; never guess them"
-                                    .into(),
-                            );
-                        }
-                        let block = (if mime == "audio/l16" { 2u64 } else { 1u64 }) * ch as u64;
-                        if info.size_bytes % block != 0 {
-                            return Err(
-                                "Raw audio byte count does not align with the sample/channel frame size"
-                                    .into(),
-                            );
-                        }
-                        raw_args = vec![
-                            "-f".into(),
-                            fmt.into(),
-                            "-ar".into(),
-                            rate.to_string(),
-                            "-ac".into(),
-                            ch.to_string(),
-                        ];
-                        info.size_bytes as f64 / (block as f64 * rate as f64)
-                    } else {
-                        let probe =
-                            media_info(&req.path, &display_path(&req.path, &self.root)).await?;
-                        probe
-                            .get("format")
-                            .and_then(|f| f.get("duration"))
-                            .and_then(|d| d.as_str())
-                            .and_then(|s| s.parse::<f64>().ok())
-                            .unwrap_or(0.0)
-                    };
-                    media_duration = if duration > 0.0 { Some(duration) } else { None };
-                    if duration > 0.0 && req.start_seconds >= duration {
-                        return Err(format!(
-                            "start_seconds must be before the media ends ({duration}s)"
-                        ));
-                    }
-
-                    let needs_conv = raw_fmt.is_some()
-                        || normalize
-                        || req.start_seconds > 0.0
-                        || req.end_seconds != -1.0
-                        || req.fps > 0.0
-                        || req.max_dimension > 0;
-                    if needs_conv {
-                        let _permit = self
-                            .conversion_sem
-                            .acquire()
-                            .await
-                            .map_err(|_| "Conversion semaphore closed".to_string())?;
-                        let suffix = if kind == "video" { ".mp4" } else { ".wav" };
-                        let staged = self.transfers.stage_pinned(suffix)?;
-                        derivatives.push(staged.clone());
-
-                        let mut args = raw_args;
-                        args.push("-i".into());
-                        args.push(req.path.to_string_lossy().into_owned());
-                        if req.start_seconds > 0.0 {
-                            args.push("-ss".into());
-                            args.push(req.start_seconds.to_string());
-                        }
-                        if req.end_seconds != -1.0 {
-                            args.push("-t".into());
-                            args.push((req.end_seconds - req.start_seconds).to_string());
-                        }
-                        if kind == "video" {
-                            args.extend(
-                                [
-                                    "-map", "0:v:0", "-map", "0:a?", "-c:v", "libx264", "-preset",
-                                    "veryfast", "-crf", "18", "-pix_fmt", "yuv420p", "-c:a", "aac",
-                                    "-movflags", "+faststart",
-                                ]
-                                .into_iter()
-                                .map(String::from),
-                            );
-                            let mut filters = Vec::new();
-                            if req.fps > 0.0 {
-                                filters.push(format!("fps={}", req.fps));
-                            }
-                            if req.max_dimension > 0 {
-                                filters.push(format!(
-                                    "scale={}:{}:force_original_aspect_ratio=decrease:force_divisible_by=2",
-                                    req.max_dimension, req.max_dimension
-                                ));
-                            } else {
-                                filters.push("scale=trunc(iw/2)*2:trunc(ih/2)*2".into());
-                            }
-                            args.push("-vf".into());
-                            args.push(filters.join(","));
-                        } else {
-                            args.extend(
-                                ["-map", "0:a:0", "-c:a", "pcm_s16le"]
-                                    .into_iter()
-                                    .map(String::from),
-                            );
-                        }
-                        run_ffmpeg(&args, &staged).await?;
-                        prepared = staged;
-
-                        let mut t = json!({
-                            "operation": if kind == "video" { "prepare_video" } else { "prepare_audio" }
-                        });
-                        let m = t.as_object_mut().unwrap();
-                        if req.start_seconds > 0.0 || req.end_seconds != -1.0 {
-                            m.insert("source_start_seconds".into(), json!(req.start_seconds));
-                            let end_val = if duration > 0.0 {
-                                json!(if req.end_seconds == -1.0 {
-                                    duration
-                                } else {
-                                    duration.min(req.end_seconds)
-                                })
-                            } else if req.end_seconds == -1.0 {
-                                Value::Null
-                            } else {
-                                json!(req.end_seconds)
-                            };
-                            m.insert("source_end_seconds".into(), end_val);
-                        }
-                        if req.fps > 0.0 {
-                            m.insert("fps".into(), json!(req.fps));
-                        }
-                        if req.max_dimension > 0 {
-                            m.insert("max_dimension".into(), json!(req.max_dimension));
-                        }
-                        if raw_fmt.is_some() {
-                            m.insert("raw_audio_wrapped".into(), json!(true));
-                            m.insert("sample_rate_hz".into(), json!(rate));
-                            m.insert("channels".into(), json!(ch));
-                        }
-                        if kind == "video" {
-                            m.insert("audio_preserved".into(), json!(true));
-                        }
-                        transforms.push(t);
-                    }
-                }
-                _ if normalize => {
-                    return Err(
-                        "Normalization is available for image/audio/video; other files are passed through as originals"
-                            .into(),
-                    );
-                }
-                _ => {}
             }
-            Ok(())
-        }
-        .await;
-
-        if let Err(err) = prep_res {
-            for d in derivatives {
-                self.transfers.unstage_now(&d);
+            _ if normalize => {
+                return Err(
+                    "Normalization is available for image/audio/video; other files are passed through as originals"
+                        .into(),
+                );
             }
-            return Err(err);
+            _ => {}
         }
 
         let final_mime = if transforms.is_empty() {
@@ -675,7 +730,7 @@ impl FileInputs {
             }
         };
 
-        let mut result = match self.transfers.prepare(
+        let mut result = self.transfers.prepare(
             prepared.clone(),
             TransferMode::Download,
             req.expires_seconds,
@@ -683,20 +738,9 @@ impl FileInputs {
             false,
             final_mime,
             "",
-        ) {
-            Ok(r) => r,
-            Err(e) => {
-                for d in derivatives {
-                    self.transfers.unstage_now(&d);
-                }
-                return Err(e);
-            }
-        };
+        )?;
 
-        // Start staging TTL only AFTER conversion succeeded and the download grant was issued.
-        for d in &derivatives {
-            self.transfers.set_staged_expiry(d, req.expires_seconds);
-        }
+        guard.disarm_and_expire(req.expires_seconds);
 
         let map = result.as_object_mut().unwrap();
         map.insert("path".into(), json!(display_path(&req.path, &self.root)));
@@ -742,7 +786,6 @@ impl FileInputs {
             }
         }
         if kind == "text" {
-            // Bounded read: never load an entire multi-GB text file just to build an 80 KB preview.
             if let Ok(file) = fs::File::open(&req.path) {
                 let mut sample = Vec::new();
                 if file.take(80_004).read_to_end(&mut sample).is_ok() {
@@ -769,7 +812,12 @@ impl FileInputs {
     }
 }
 
-async fn run_ffmpeg(args: &[String], output: &Path) -> Result<(), String> {
+async fn run_ffmpeg(
+    args: &[String],
+    input: &Path,
+    output: &Path,
+    policy: &PermissionPolicy,
+) -> Result<(), String> {
     let mut cmd = Command::new("ffmpeg");
     cmd.args([
         "-nostdin",
@@ -782,7 +830,19 @@ async fn run_ffmpeg(args: &[String], output: &Path) -> Result<(), String> {
     .args(args)
     .arg(output);
 
-    let (ok, _, stderr) = run_bounded_cmd(&mut cmd, Duration::from_secs(120), 1024, 32 * 1024)
+    // Grant access only to the validated input file and the single pre-created output file.
+    let extra = vec![
+        (
+            input.to_path_buf(),
+            PermMode { read: true, write: false, exec: false },
+        ),
+        (
+            output.to_path_buf(),
+            PermMode { read: true, write: true, exec: false },
+        ),
+    ];
+    let ll = policy.prepare_landlock(&extra)?;
+    let (ok, _, stderr) = run_bounded_cmd(&mut cmd, Duration::from_secs(120), 1024, 32 * 1024, ll)
         .await
         .map_err(|e| match e.as_str() {
             "NOT_FOUND" => "Install ffmpeg to prepare this media".to_string(),

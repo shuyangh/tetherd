@@ -15,6 +15,8 @@ use serde_json::{json, Value};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
+use crate::permissions::{LandlockPlan, PermMode, PermissionPolicy};
+
 const MAX_IMAGE_DIM: u32 = 16_384;
 const MAX_DECODE_ALLOC: u64 = 256 * 1024 * 1024;
 const MAX_GIF_FRAMES: usize = 1024;
@@ -106,7 +108,8 @@ pub fn decode_and_encode_jpeg(
 }
 
 fn decode_frame(path: &Path, frame_index: usize) -> Result<(DynamicImage, (u32, u32), usize), String> {
-    // Stream GIF frames one-by-one without buffering the whole animation in RAM.
+    // Stream GIF frames one-by-one without buffering the whole animation in RAM,
+    // while counting the exact total frame count up to MAX_GIF_FRAMES.
     if let Ok(file) = File::open(path) {
         if let Ok(mut decoder) = GifDecoder::new(BufReader::new(file)) {
             decoder
@@ -121,14 +124,10 @@ fn decode_frame(path: &Path, frame_index: usize) -> Result<(DynamicImage, (u32, 
                 total = idx + 1;
                 if idx == frame_index {
                     selected = Some(frame.into_buffer());
-                    break;
                 }
             }
             if let Some(buf) = selected {
-                // Report at least frame_index + 1; check if more frames exist without decoding all.
-                let has_more = frames.next().is_some();
-                let count = if has_more { total + 1 } else { total };
-                return Ok((DynamicImage::ImageRgba8(buf), orig, count));
+                return Ok((DynamicImage::ImageRgba8(buf), orig, total));
             }
             if total > 0 {
                 return Err(format!(
@@ -184,11 +183,19 @@ pub async fn run_bounded_cmd(
     timeout: Duration,
     max_stdout: u64,
     max_stderr: u64,
+    landlock: Option<LandlockPlan>,
 ) -> Result<(bool, Vec<u8>, Vec<u8>), String> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+
+    if let Some(plan) = landlock {
+        // SAFETY: LandlockPlan::apply_in_pre_exec uses only async-signal-safe syscalls.
+        unsafe {
+            cmd.pre_exec(move || plan.apply_in_pre_exec());
+        }
+    }
 
     let mut child = cmd.spawn().map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
@@ -240,7 +247,7 @@ pub async fn run_bounded_cmd(
     }
 }
 
-pub async fn media_info(path: &Path, label: &str) -> Result<Value, String> {
+pub async fn media_info(path: &Path, label: &str, policy: Option<&PermissionPolicy>) -> Result<Value, String> {
     let mut cmd = Command::new("ffprobe");
     cmd.args([
         "-v",
@@ -254,7 +261,11 @@ pub async fn media_info(path: &Path, label: &str) -> Result<Value, String> {
     ])
     .arg(path);
 
-    let (ok, stdout, _) = run_bounded_cmd(&mut cmd, Duration::from_secs(15), 1024 * 1024, 16 * 1024)
+    let ll = match policy {
+        Some(pol) => pol.prepare_landlock(&[(path.to_path_buf(), PermMode { read: true, write: false, exec: false })])?,
+        None => None,
+    };
+    let (ok, stdout, _) = run_bounded_cmd(&mut cmd, Duration::from_secs(15), 1024 * 1024, 16 * 1024, ll)
         .await
         .map_err(|e| match e.as_str() {
             "NOT_FOUND" => "Install ffmpeg (including ffprobe) on this Linux computer".to_string(),
@@ -278,6 +289,7 @@ pub async fn extract_video_frames(
     path: &Path,
     timestamps: &[f64],
     max_dimension: u32,
+    policy: Option<&PermissionPolicy>,
 ) -> Result<Vec<(f64, String)>, String> {
     if !(1..=8).contains(&timestamps.len()) {
         return Err("Supply 1..8 timestamps in seconds; inspect_media gives the duration".into());
@@ -326,7 +338,11 @@ pub async fn extract_video_frames(
             "pipe:1",
         ]);
 
-        let (ok, stdout, _) = run_bounded_cmd(&mut cmd, remaining, 16 * 1024 * 1024, 16 * 1024)
+        let ll = match policy {
+            Some(pol) => pol.prepare_landlock(&[(path.to_path_buf(), PermMode { read: true, write: false, exec: false })])?,
+            None => None,
+        };
+        let (ok, stdout, _) = run_bounded_cmd(&mut cmd, remaining, 16 * 1024 * 1024, 16 * 1024, ll)
             .await
             .map_err(|e| match e.as_str() {
                 "NOT_FOUND" => "Install ffmpeg on this Linux computer".to_string(),
@@ -348,4 +364,28 @@ pub async fn extract_video_frames(
         frames.push((ts, b64));
     }
     Ok(frames)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gif_exact_frame_count_reports_all_frames() {
+        let mut gif_bytes = Vec::new();
+        {
+            let mut enc = image::codecs::gif::GifEncoder::new(&mut gif_bytes);
+            for i in 0..4u8 {
+                let px = image::Rgba([i.wrapping_mul(60), 100, 200, 255]);
+                let img = image::RgbaImage::from_pixel(2, 2, px);
+                enc.encode_frame(image::Frame::new(img)).unwrap();
+            }
+        }
+        let path = std::env::temp_dir().join(format!("tetherd-gif-test-{}.gif", std::process::id()));
+        std::fs::write(&path, &gif_bytes).unwrap();
+        let (_img, dims, frame_count) = decode_frame(&path, 0).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(dims, (2, 2));
+        assert_eq!(frame_count, 4);
+    }
 }

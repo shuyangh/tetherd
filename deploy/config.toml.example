@@ -1,0 +1,74 @@
+# ~/.config/tetherd/config.toml
+# Environment variables (TETHERD_*) override values in this file.
+# Keep OAuth secrets in ~/.config/tetherd/env (mode 0600) or under [oauth] below.
+
+base_url = "https://example.com"
+owner_email = "you@example.com"
+root = "~"
+
+[server]
+host = "127.0.0.1"
+port = 8765
+max_conversions = 2
+# staging_dir = "/tmp/tetherd-1000"
+# state_dir = "~/.local/state/tetherd"
+
+[permissions]
+# Default rwx permission when no path rule matches ("rwx", "rx", "r", "-").
+default = "rwx"
+# Optional Linux Landlock LSM enforcement for child processes (bash, ffmpeg, stdio MCP).
+enforce_landlock = false
+
+[permissions.paths]
+# Longest-prefix-match per-path rwx rules (uncomment to customize):
+# "~" = "r"
+# "~/Projects" = "rwx"
+# "/tmp" = "rwx"
+# "~/.ssh" = "-"
+# "~/.gnupg" = "-"
+# "~/.config/tetherd" = "-"
+
+[security]
+sandbox_root = false
+disable_shell = false
+read_only = false
+# allowed_origins = ["https://gemini.google.com"]
+
+[plugins]
+# Native dynamic .so plugin directories (loaded in-process via stable C ABI).
+dirs = [
+  "~/.config/tetherd/plugins",
+]
+# Optional allow/deny lists by plugin manifest name (case-insensitive):
+# allow = ["desktop", "recorder"]
+# deny = ["hello"]
+
+# Arbitrary per-plugin configuration tables passed to Host::config() as JSON:
+# [plugins.config.desktop]
+# max_dimension = 1920
+# confirm_destructive = false
+
+[skills]
+# Set dirs = [] to disable global skill auto-discovery (project <cwd>/.agents/skills still works).
+dirs = [
+  "~/.config/tetherd/skills",
+  "~/.agents/skills",
+]
+# allow = ["paper-search", "pdf"]
+# deny = ["grill-me"]
+
+[mcp_proxy]
+enabled = true
+trust_project_mcp = false
+idle_timeout_secs = 600
+# Optional external standard mcp.json files to merge (in addition to [mcp_servers.*] below):
+config_paths = [
+  "~/.config/tetherd/mcp.json",
+  "~/.config/mcp/mcp.json",
+]
+
+# Define external downstream MCP servers directly in config.toml:
+# [mcp_servers.example]
+# command = "npx"
+# args = ["-y", "some-mcp-server"]
+# expose = "proxy"

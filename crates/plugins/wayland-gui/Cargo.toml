@@ -1,0 +1,19 @@
+[package]
+name = "wayland-gui"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Zero-CLI native Wayland GUI automation plugin for tetherd using Linux /dev/uinput, Wayland wire protocol, and Portal ScreenCast + PipeWire."
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+libc = "0.2"
+pipewire = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tetherd-sdk = { path = "../../tetherd-sdk" }
+zbus = { version = "5", default-features = false, features = ["blocking-api", "tokio"] }

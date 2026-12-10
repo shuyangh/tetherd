@@ -24,6 +24,8 @@ const REFRESH_TTL_SECS: u64 = 30 * 24 * 3600;
 const CODE_TTL_SECS: u64 = 300;
 const TX_TTL_SECS: u64 = 600;
 const MAX_REGISTERED_CLIENTS: usize = 64;
+const MAX_PENDING_TRANSACTIONS: usize = 256;
+const MAX_PENDING_AUTH_CODES: usize = 256;
 const MAX_REDIRECT_URIS_PER_CLIENT: usize = 10;
 const MAX_CLIENT_NAME_LEN: usize = 256;
 const MAX_REDIRECT_URI_LEN: usize = 2048;
@@ -101,7 +103,7 @@ struct AuthCodeRecord {
     expires_at: u64,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct PersistedState {
     clients: HashMap<String, RegisteredClient>,
     access_tokens: HashMap<String, AccessTokenRecord>,
@@ -119,6 +121,8 @@ pub struct AuthState {
     pub config: Config,
     state_file: PathBuf,
     persisted: Mutex<PersistedState>,
+    /// Serializes disk writes outside `persisted` mutex so `fsync` never blocks `verify_bearer`.
+    disk_lock: Arc<Mutex<()>>,
     ephemeral: Mutex<EphemeralState>,
     http: reqwest::Client,
 }
@@ -150,6 +154,7 @@ impl AuthState {
             config,
             state_file,
             persisted: Mutex::new(persisted),
+            disk_lock: Arc::new(Mutex::new(())),
             ephemeral: Mutex::new(EphemeralState {
                 transactions: HashMap::new(),
                 auth_codes: HashMap::new(),
@@ -158,26 +163,35 @@ impl AuthState {
         })
     }
 
-    fn save_persisted(&self, st: &mut PersistedState) -> Result<(), String> {
+    fn snapshot_for_save(&self, st: &mut PersistedState) -> Result<String, String> {
         let now = now_secs();
         st.access_tokens.retain(|_, v| v.expires_at > now);
         st.refresh_tokens.retain(|_, v| v.expires_at > now);
         st.consumed_refresh_tokens.retain(|_, v| v.expires_at > now);
+        serde_json::to_string_pretty(st).map_err(|e| format!("Cannot serialize OAuth state: {e}"))
+    }
 
-        let json_str = serde_json::to_string_pretty(st)
-            .map_err(|e| format!("Cannot serialize OAuth state: {e}"))?;
-        let tmp = self.state_file.with_extension("json.tmp");
-        let mut f = File::create(&tmp).map_err(|e| format!("Cannot create state tmp: {e}"))?;
-        f.set_permissions(Permissions::from_mode(0o600))
-            .map_err(|e| format!("Cannot chmod state tmp: {e}"))?;
-        f.write_all(json_str.as_bytes())
-            .map_err(|e| format!("Cannot write state tmp: {e}"))?;
-        f.sync_all()
-            .map_err(|e| format!("Cannot fsync state tmp: {e}"))?;
-        drop(f);
-        fs::rename(&tmp, &self.state_file)
-            .map_err(|e| format!("Cannot atomically replace OAuth state: {e}"))?;
-        Ok(())
+    /// Persist serialized OAuth JSON to disk on a blocking thread without holding `self.persisted`.
+    async fn write_snapshot_async(&self, json_str: String) -> Result<(), String> {
+        let state_file = self.state_file.clone();
+        let disk_lock = Arc::clone(&self.disk_lock);
+        tokio::task::spawn_blocking(move || {
+            let _guard = disk_lock.lock().unwrap();
+            let tmp = state_file.with_extension("json.tmp");
+            let mut f = File::create(&tmp).map_err(|e| format!("Cannot create state tmp: {e}"))?;
+            f.set_permissions(Permissions::from_mode(0o600))
+                .map_err(|e| format!("Cannot chmod state tmp: {e}"))?;
+            f.write_all(json_str.as_bytes())
+                .map_err(|e| format!("Cannot write state tmp: {e}"))?;
+            f.sync_all()
+                .map_err(|e| format!("Cannot fsync state tmp: {e}"))?;
+            drop(f);
+            fs::rename(&tmp, &state_file)
+                .map_err(|e| format!("Cannot atomically replace OAuth state: {e}"))?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| format!("OAuth persistence worker failed: {e}"))?
     }
 
     pub fn verify_bearer(&self, headers: &HeaderMap) -> Result<String, Response> {
@@ -297,7 +311,6 @@ pub async fn register_client(
         }
     }
 
-    // RFC 7591 default is client_secret_basic when omitted.
     let method = req
         .token_endpoint_auth_method
         .unwrap_or_else(|| "client_secret_basic".into());
@@ -333,10 +346,9 @@ pub async fn register_client(
         created_at: now,
     };
 
-    {
+    let snapshot = {
         let mut st = auth.persisted.lock().unwrap();
         if st.clients.len() >= MAX_REGISTERED_CLIENTS {
-            // Evict oldest client without active tokens before rejecting.
             let active_clients: std::collections::HashSet<&str> = st
                 .refresh_tokens
                 .values()
@@ -364,15 +376,29 @@ pub async fn register_client(
             }
         }
         st.clients.insert(client_id.clone(), client);
-        if let Err(err) = auth.save_persisted(&mut st) {
-            st.clients.remove(&client_id);
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                no_store_headers(),
-                Json(json!({ "error": "server_error", "error_description": err })),
-            )
-                .into_response();
+        match auth.snapshot_for_save(&mut st) {
+            Ok(s) => s,
+            Err(err) => {
+                st.clients.remove(&client_id);
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    no_store_headers(),
+                    Json(json!({ "error": "server_error", "error_description": err })),
+                )
+                    .into_response();
+            }
         }
+    };
+
+    if let Err(err) = auth.write_snapshot_async(snapshot).await {
+        let mut st = auth.persisted.lock().unwrap();
+        st.clients.remove(&client_id);
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            no_store_headers(),
+            Json(json!({ "error": "server_error", "error_description": err })),
+        )
+            .into_response();
     }
 
     let mut resp = json!({
@@ -437,6 +463,13 @@ pub async fn authorize(
         let mut eph = auth.ephemeral.lock().unwrap();
         let now = now_secs();
         eph.transactions.retain(|_, v| v.expires_at > now);
+        if eph.transactions.len() >= MAX_PENDING_TRANSACTIONS {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                "Too many pending OAuth authorization transactions; retry later",
+            )
+                .into_response();
+        }
         eph.transactions.insert(
             tx_id.clone(),
             PendingTx {
@@ -560,6 +593,13 @@ pub async fn auth_callback(
         let mut eph = auth.ephemeral.lock().unwrap();
         let now = now_secs();
         eph.auth_codes.retain(|_, v| v.expires_at > now);
+        if eph.auth_codes.len() >= MAX_PENDING_AUTH_CODES {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                "Too many pending authorization codes; retry later",
+            )
+                .into_response();
+        }
         eph.auth_codes.insert(
             code.clone(),
             AuthCodeRecord {
@@ -639,41 +679,11 @@ pub async fn token_endpoint(
             .into_response();
     };
 
-    // Enforce the client's registered token_endpoint_auth_method.
-    {
-        let st = auth.persisted.lock().unwrap();
-        let Some(client) = st.clients.get(&client_id) else {
-            return (
-                StatusCode::UNAUTHORIZED,
-                no_store_headers(),
-                Json(json!({ "error": "invalid_client" })),
-            )
-                .into_response();
-        };
-        let auth_ok = match client.token_endpoint_auth_method.as_str() {
-            "none" => true,
-            "client_secret_basic" => match (&basic, &client.client_secret) {
-                (Some((id, sec)), Some(expected)) => id == &client_id && sec == expected,
-                _ => false,
-            },
-            "client_secret_post" => match (&form.client_secret, &client.client_secret) {
-                (Some(sec), Some(expected)) => sec == expected,
-                _ => false,
-            },
-            _ => false,
-        };
-        if !auth_ok {
-            return (
-                StatusCode::UNAUTHORIZED,
-                no_store_headers(),
-                Json(json!({ "error": "invalid_client" })),
-            )
-                .into_response();
-        }
-    }
-
     match form.grant_type.as_str() {
         "authorization_code" => {
+            if let Err(resp) = verify_client_auth(&auth, &client_id, &basic, &form) {
+                return resp;
+            }
             let (Some(code), Some(verifier), Some(redirect_uri)) =
                 (form.code, form.code_verifier, form.redirect_uri)
             else {
@@ -720,10 +730,10 @@ pub async fn token_endpoint(
             }
 
             let family_id = uuid::Uuid::new_v4().to_string();
-            issue_tokens(&auth, &client_id, &rec.email, family_id, None)
+            issue_tokens(&auth, &client_id, &rec.email, family_id, None).await
         }
         "refresh_token" => {
-            let Some(rt) = form.refresh_token else {
+            let Some(rt) = form.refresh_token.clone() else {
                 return (
                     StatusCode::BAD_REQUEST,
                     no_store_headers(),
@@ -732,15 +742,78 @@ pub async fn token_endpoint(
                     .into_response();
             };
 
-            let (email, family_id, old_rec) = {
+            enum RefreshDecision {
+                ErrResp(Response),
+                RevokeSnapshot(String, HashMap<String, AccessTokenRecord>, HashMap<String, RefreshTokenRecord>),
+                ExpiredSnapshot(Option<String>),
+                Rotate(String, String, RefreshTokenRecord),
+            }
+
+            let decision = {
                 let mut st = auth.persisted.lock().unwrap();
-                // Replay detection: if this refresh token was already consumed, revoke its entire family.
-                if let Some(consumed) = st.consumed_refresh_tokens.get(&rt).cloned() {
+                if let Err(resp) = verify_client_auth_locked(&st, &client_id, &basic, &form) {
+                    RefreshDecision::ErrResp(resp)
+                } else if let Some(consumed) = st.consumed_refresh_tokens.get(&rt).cloned() {
                     let fam = consumed.family_id;
+                    let prev_access = st.access_tokens.clone();
+                    let prev_refresh = st.refresh_tokens.clone();
                     st.access_tokens.retain(|_, v| v.family_id != fam);
                     st.refresh_tokens.retain(|_, v| v.family_id != fam);
-                    let _ = auth.save_persisted(&mut st);
-                    return (
+                    match auth.snapshot_for_save(&mut st) {
+                        Ok(snap) => RefreshDecision::RevokeSnapshot(snap, prev_access, prev_refresh),
+                        Err(err) => {
+                            st.access_tokens = prev_access;
+                            st.refresh_tokens = prev_refresh;
+                            RefreshDecision::ErrResp(
+                                (
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    no_store_headers(),
+                                    Json(json!({ "error": "server_error", "error_description": err })),
+                                )
+                                    .into_response(),
+                            )
+                        }
+                    }
+                } else if let Some(rec) = st.refresh_tokens.get(&rt).cloned() {
+                    if rec.expires_at <= now_secs() || rec.client_id != client_id {
+                        st.refresh_tokens.remove(&rt);
+                        RefreshDecision::ExpiredSnapshot(auth.snapshot_for_save(&mut st).ok())
+                    } else {
+                        let fam = if rec.family_id.is_empty() {
+                            uuid::Uuid::new_v4().to_string()
+                        } else {
+                            rec.family_id.clone()
+                        };
+                        let email = rec.email.clone();
+                        RefreshDecision::Rotate(email, fam, rec)
+                    }
+                } else {
+                    RefreshDecision::ErrResp(
+                        (
+                            StatusCode::BAD_REQUEST,
+                            no_store_headers(),
+                            Json(json!({ "error": "invalid_grant" })),
+                        )
+                            .into_response(),
+                    )
+                }
+            };
+
+            match decision {
+                RefreshDecision::ErrResp(r) => r,
+                RefreshDecision::RevokeSnapshot(snap, prev_access, prev_refresh) => {
+                    if let Err(err) = auth.write_snapshot_async(snap).await {
+                        let mut st = auth.persisted.lock().unwrap();
+                        st.access_tokens = prev_access;
+                        st.refresh_tokens = prev_refresh;
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            no_store_headers(),
+                            Json(json!({ "error": "server_error", "error_description": err })),
+                        )
+                            .into_response();
+                    }
+                    (
                         StatusCode::BAD_REQUEST,
                         no_store_headers(),
                         Json(json!({
@@ -748,35 +821,23 @@ pub async fn token_endpoint(
                             "error_description": "Refresh token reuse detected; session revoked"
                         })),
                     )
-                        .into_response();
+                        .into_response()
                 }
-                let Some(rec) = st.refresh_tokens.get(&rt).cloned() else {
-                    return (
+                RefreshDecision::ExpiredSnapshot(maybe_snap) => {
+                    if let Some(snap) = maybe_snap {
+                        let _ = auth.write_snapshot_async(snap).await;
+                    }
+                    (
                         StatusCode::BAD_REQUEST,
                         no_store_headers(),
                         Json(json!({ "error": "invalid_grant" })),
                     )
-                        .into_response();
-                };
-                if rec.expires_at <= now_secs() || rec.client_id != client_id {
-                    st.refresh_tokens.remove(&rt);
-                    let _ = auth.save_persisted(&mut st);
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        no_store_headers(),
-                        Json(json!({ "error": "invalid_grant" })),
-                    )
-                        .into_response();
+                        .into_response()
                 }
-                let fam = if rec.family_id.is_empty() {
-                    uuid::Uuid::new_v4().to_string()
-                } else {
-                    rec.family_id.clone()
-                };
-                (rec.email.clone(), fam, rec)
-            };
-
-            issue_tokens(&auth, &client_id, &email, family_id, Some((rt, old_rec)))
+                RefreshDecision::Rotate(email, fam, rec) => {
+                    issue_tokens(&auth, &client_id, &email, fam, Some((rt, rec))).await
+                }
+            }
         }
         _ => (
             StatusCode::BAD_REQUEST,
@@ -787,7 +848,54 @@ pub async fn token_endpoint(
     }
 }
 
-fn issue_tokens(
+fn verify_client_auth(
+    auth: &AuthState,
+    client_id: &str,
+    basic: &Option<(String, String)>,
+    form: &TokenForm,
+) -> Result<(), Response> {
+    let st = auth.persisted.lock().unwrap();
+    verify_client_auth_locked(&st, client_id, basic, form)
+}
+
+fn verify_client_auth_locked(
+    st: &PersistedState,
+    client_id: &str,
+    basic: &Option<(String, String)>,
+    form: &TokenForm,
+) -> Result<(), Response> {
+    let Some(client) = st.clients.get(client_id) else {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            no_store_headers(),
+            Json(json!({ "error": "invalid_client" })),
+        )
+            .into_response());
+    };
+    let auth_ok = match client.token_endpoint_auth_method.as_str() {
+        "none" => true,
+        "client_secret_basic" => match (basic, &client.client_secret) {
+            (Some((id, sec)), Some(expected)) => id == client_id && sec == expected,
+            _ => false,
+        },
+        "client_secret_post" => match (&form.client_secret, &client.client_secret) {
+            (Some(sec), Some(expected)) => sec == expected,
+            _ => false,
+        },
+        _ => false,
+    };
+    if !auth_ok {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            no_store_headers(),
+            Json(json!({ "error": "invalid_client" })),
+        )
+            .into_response());
+    }
+    Ok(())
+}
+
+async fn issue_tokens(
     auth: &AuthState,
     client_id: &str,
     email: &str,
@@ -797,7 +905,8 @@ fn issue_tokens(
     let now = now_secs();
     let access = random_token(32);
     let refresh = random_token(32);
-    {
+
+    let snapshot = {
         let mut st = auth.persisted.lock().unwrap();
         if let Some((ref old_rt, _)) = rotated_from {
             st.refresh_tokens.remove(old_rt);
@@ -827,22 +936,41 @@ fn issue_tokens(
                 expires_at: now + REFRESH_TTL_SECS,
             },
         );
-        if let Err(err) = auth.save_persisted(&mut st) {
-            // Roll back in-memory mutation so disk and memory stay consistent.
-            st.access_tokens.remove(&access);
-            st.refresh_tokens.remove(&refresh);
-            if let Some((old_rt, old_rec)) = rotated_from {
-                st.consumed_refresh_tokens.remove(&old_rt);
-                st.refresh_tokens.insert(old_rt, old_rec);
+        match auth.snapshot_for_save(&mut st) {
+            Ok(s) => s,
+            Err(err) => {
+                st.access_tokens.remove(&access);
+                st.refresh_tokens.remove(&refresh);
+                if let Some((old_rt, old_rec)) = rotated_from {
+                    st.consumed_refresh_tokens.remove(&old_rt);
+                    st.refresh_tokens.insert(old_rt, old_rec);
+                }
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    no_store_headers(),
+                    Json(json!({ "error": "server_error", "error_description": err })),
+                )
+                    .into_response();
             }
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                no_store_headers(),
-                Json(json!({ "error": "server_error", "error_description": err })),
-            )
-                .into_response();
         }
+    };
+
+    if let Err(err) = auth.write_snapshot_async(snapshot).await {
+        let mut st = auth.persisted.lock().unwrap();
+        st.access_tokens.remove(&access);
+        st.refresh_tokens.remove(&refresh);
+        if let Some((old_rt, old_rec)) = rotated_from {
+            st.consumed_refresh_tokens.remove(&old_rt);
+            st.refresh_tokens.insert(old_rt, old_rec);
+        }
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            no_store_headers(),
+            Json(json!({ "error": "server_error", "error_description": err })),
+        )
+            .into_response();
     }
+
     (
         StatusCode::OK,
         no_store_headers(),

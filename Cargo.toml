@@ -1,11 +1,21 @@
+[workspace]
+members = [
+    ".",
+    "crates/tetherd-abi",
+    "crates/tetherd-sdk",
+    "crates/plugins/wayland-gui",
+    "examples/hello-plugin",
+]
+resolver = "3"
+
 [package]
 name = "tetherd"
-version = "0.3.0"
+version = "0.1.0"
 edition = "2024"
 license = "MIT"
 readme = "README.md"
-description = "Personal Linux remote MCP daemon with OAuth 2.1 DCR, media preparation, and streaming file transfers."
-keywords = ["mcp", "linux", "daemon", "oauth", "ai"]
+description = "Personal Linux remote MCP microkernel daemon with OAuth 2.1 DCR, media preparation, streaming file transfers, and native C-ABI dynamic plugins."
+keywords = ["mcp", "linux", "daemon", "oauth", "plugins"]
 categories = ["command-line-utilities", "web-programming"]
 
 [dependencies]
@@ -20,6 +30,7 @@ http = "1"
 http-body-util = "0.1"
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
 libc = "0.2"
+libloading = "0.8"
 lopdf = "0.36"
 mime_guess = "2"
 rand = "0.9"
@@ -27,8 +38,10 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+tetherd-abi = { path = "crates/tetherd-abi" }
 tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["io"] }
+toml = "0.8"
 tower-http = { version = "0.6", features = ["cors"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

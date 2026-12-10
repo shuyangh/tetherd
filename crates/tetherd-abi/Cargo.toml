@@ -1,0 +1,8 @@
+[package]
+name = "tetherd-abi"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Zero-dependency stable C ABI contract between the tetherd microkernel and native dynamic plugins."
+
+[dependencies]
